@@ -143,7 +143,7 @@
         </div>
       </div>
 
-      <div v-if="loading" class="typing-line">{{ isEn() ? 'Assistant is thinking...' : '助手正在思考…' }}</div>
+      <div v-if="loading && !firstToken" class="typing-line">{{ isEn() ? 'Assistant is thinking...' : '助手正在思考…' }}</div>
     </div>
 
     <!-- 底部固定输入区：快捷模板 + 输入框 + 提示，滚动时不动 -->
@@ -195,6 +195,8 @@ export default {
       loading: false,
       error: '',
       seq: 0,
+      firstToken: false, // 是否已收到第一个字，用于隐藏“正在思考”
+      scrollRaf: 0,
     };
   },
   computed: {
@@ -294,29 +296,97 @@ export default {
       this.input = '';
       this.error = '';
       this.loading = true;
+      this.firstToken = false;
 
       try {
         const response = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...userStore.authHeaders() },
-          body: JSON.stringify({ message: text, history }),
+          body: JSON.stringify({ message: text, history, stream: true }),
         });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || '请求失败');
+        if (!response.ok) {
+          let data = {};
+          try {
+            data = await response.json();
+          } catch (err) {
+            data = {};
+          }
+          throw new Error(data.error || (this.isEn() ? 'Request failed' : '请求失败'));
+        }
+
+        // 先把空的助手气泡放进来，后面按 SSE 事件往里填
         this.messages.push({
           id: this.nextId(),
           role: 'bot',
-          text: data.reply || '',
-          tools: data.tools || [],
-          cards: data.cards || [],
-          action: data.action || null,
+          text: '',
+          tools: [],
+          cards: [],
+          action: null,
           confirmState: '',
         });
+        // 取数组里的响应式代理再改，否则直接改原始对象不会触发视图更新
+        const botMsg = this.messages[this.messages.length - 1];
+        await this.readStream(response, botMsg);
       } catch (err) {
         this.error = err.message || (this.isEn() ? 'Request failed' : '请求失败');
       } finally {
         this.loading = false;
       }
+    },
+    // 读取 SSE：后端按 data: {json}\n\n 推送 delta / tool / done / error
+    async readStream(response, msg) {
+      if (!response.body) throw new Error(this.isEn() ? 'Streaming unsupported' : '当前浏览器不支持流式输出');
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      const handleFrame = (frame) => {
+        const dataText = frame
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trim())
+          .join('');
+        if (!dataText) return;
+        let event;
+        try {
+          event = JSON.parse(dataText);
+        } catch (err) {
+          return;
+        }
+        if (event.type === 'delta' && event.text) {
+          this.firstToken = true;
+          msg.text += event.text;
+          this.scrollIfNearBottom();
+        } else if (event.type === 'tool' && event.name) {
+          if (!msg.tools.includes(event.name)) msg.tools.push(event.name);
+        } else if (event.type === 'done') {
+          msg.cards = event.cards || [];
+          msg.action = event.action || null;
+          if (!msg.text) msg.text = event.reply || '';
+        } else if (event.type === 'error') {
+          throw new Error(event.message || (this.isEn() ? 'Request failed' : '请求失败'));
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop();
+        for (const frame of frames) handleFrame(frame);
+      }
+      if (buffer.trim()) handleFrame(buffer);
+    },
+    // 只当用户本来就在底部时才跟随滚动，避免打断往上翻看
+    scrollIfNearBottom() {
+      const doc = document.scrollingElement || document.documentElement;
+      const nearBottom = doc.scrollHeight - doc.scrollTop - window.innerHeight < 160;
+      if (!nearBottom || this.scrollRaf) return;
+      this.scrollRaf = requestAnimationFrame(() => {
+        this.scrollRaf = 0;
+        window.scrollTo(0, doc.scrollHeight);
+      });
     },
     pushBot(text) {
       this.messages.push({ id: this.nextId(), role: 'bot', text, tools: [], cards: [], confirmState: '' });

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
-from flask import Flask, abort, g, jsonify, request, send_file
+from flask import Flask, Response, abort, g, jsonify, request, send_file, stream_with_context
 from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 import httpx
@@ -1956,9 +1956,117 @@ def chat_run_tool(name: str, args: dict, user: dict | None) -> tuple[dict, dict 
     return raw, card, action
 
 
+def chat_generate(contents: list, user: dict | None):
+    """一次问答的生成器：边调模型边产出事件，流式与非流式接口共用。
+
+    事件：("delta", 文本片段) / ("tool", 工具名) / ("final", 收尾数据)
+    """
+    client = llm_get_client()
+    config = types.GenerateContentConfig(
+        system_instruction=CHAT_SYSTEM_PROMPT,
+        tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)],
+    )
+    final_config = types.GenerateContentConfig(
+        system_instruction=CHAT_SYSTEM_PROMPT,
+        tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)],
+        tool_config=types.ToolConfig(
+            function_calling_config=types.FunctionCallingConfig(mode="NONE")
+        ),
+    )
+
+    seen_calls: dict[str, dict] = {}
+    tool_names: list[str] = []
+    cards: list[dict] = []
+    action = None
+    reply_parts: list[str] = []
+
+    for _round in range(CHAT_MAX_ROUNDS):
+        round_text = ""
+        streamed_parts = []
+        calls = []
+        call_keys = []
+        for chunk in client.models.generate_content_stream(model=CHAT_MODEL, contents=contents, config=config):
+            candidate = chunk.candidates[0] if getattr(chunk, "candidates", None) else None
+            content = candidate.content if candidate else None
+            if content and content.parts:
+                # 原样保留 part（含 thought_signature），构造新 Part 会导致下一轮 400
+                streamed_parts.extend(content.parts)
+            piece = getattr(chunk, "text", None)
+            if piece:
+                round_text += piece
+                reply_parts.append(piece)
+                yield ("delta", piece)
+            for fc in (getattr(chunk, "function_calls", None) or []):
+                if not getattr(fc, "name", None):
+                    continue
+                key = f"{fc.name}:{json.dumps(dict(fc.args or {}), ensure_ascii=False, sort_keys=True)}"
+                if key in call_keys:
+                    continue
+                call_keys.append(key)
+                calls.append(fc)
+
+        if not calls:
+            break
+
+        # 把本轮模型内容回填进对话，再追加工具结果
+        if streamed_parts:
+            contents.append(types.Content(role="model", parts=streamed_parts))
+        else:
+            parts = [types.Part(text=round_text)] if round_text else []
+            parts.extend(types.Part(function_call=fc) for fc in calls)
+            contents.append(types.Content(role="model", parts=parts))
+
+        response_parts = []
+        for fc in calls:
+            call_args = dict(fc.args or {})
+            call_key = f"{fc.name}:{json.dumps(call_args, ensure_ascii=False, sort_keys=True)}"
+            tool_names.append(fc.name)
+            yield ("tool", fc.name)
+            if call_key in seen_calls:
+                # 同一工具同一参数重复调用：不再执行，直接告诉模型“查过了”
+                result = {
+                    "note": "相同参数的查询刚刚已经做过，请不要重复调用，直接用已有结果回答用户",
+                }
+            else:
+                result, card, act = chat_run_tool(fc.name, call_args, user)
+                seen_calls[call_key] = result
+                if card:
+                    cards.append(card)
+                if act:
+                    action = act
+            response_parts.append(
+                types.Part(
+                    function_response=types.FunctionResponse(name=fc.name, response=result)
+                )
+            )
+        contents.append({"role": "user", "parts": response_parts})
+    else:
+        # 工具轮次用尽：关闭工具再问一次，强制它用已有结果作答
+        contents.append({
+            "role": "user",
+            "parts": [{"text": "请不要调用工具，直接根据上面查到的结果回答用户的问题。"}],
+        })
+        for chunk in client.models.generate_content_stream(model=CHAT_MODEL, contents=contents, config=final_config):
+            piece = getattr(chunk, "text", None)
+            if piece:
+                reply_parts.append(piece)
+                yield ("delta", piece)
+
+    reply = "".join(reply_parts).strip() or "没查到可用信息，可以换一种说法再问一次。"
+    yield ("final", {"reply": reply, "tools": tool_names, "cards": cards, "action": action})
+
+
+def chat_sse(data: dict) -> str:
+    """把一条事件序列化成 SSE 帧。"""
+    return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
+
+
 @app.route("/api/chat", methods=["POST"])
 def chat():
-    """AI 学习助手：一次请求内完成“模型思考 → 调工具 → 组织回答”。"""
+    """AI 学习助手：一次请求内完成“模型思考 → 调工具 → 组织回答”。
+
+    body 带 stream=true（或 Accept: text/event-stream）时按 SSE 逐字返回。
+    """
     payload = request.get_json(silent=True) or {}
     message = str(payload.get("message") or "").strip()[:CHAT_MAX_MESSAGE_CHARS]
     if not message:
@@ -1977,86 +2085,51 @@ def chat():
             contents.append({"role": role, "parts": [{"text": text}]})
     contents.append({"role": "user", "parts": [{"text": message}]})
 
-    config = types.GenerateContentConfig(
-        system_instruction=CHAT_SYSTEM_PROMPT,
-        tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)],
-    )
+    accept = request.headers.get("Accept") or ""
+    want_stream = str(payload.get("stream") or "").lower() in ("1", "true", "yes") or "text/event-stream" in accept
 
-    client = llm_get_client()
-    tool_names: list[str] = []
-    cards: list[dict] = []
-    action = None
-    reply = ""
+    if want_stream:
+        def generate():
+            yield chat_sse({"type": "meta", "model": CHAT_MODEL, "logged_in": bool(user)})
+            try:
+                for event, data in chat_generate(contents, user):
+                    if event == "delta":
+                        yield chat_sse({"type": "delta", "text": data})
+                    elif event == "tool":
+                        yield chat_sse({"type": "tool", "name": data})
+                    else:
+                        yield chat_sse({
+                            "type": "done",
+                            "model": CHAT_MODEL,
+                            "logged_in": bool(user),
+                            **data,
+                        })
+            except Exception as exc:  # noqa: BLE001 - 流已开始，只能把错误写进流里
+                yield chat_sse({"type": "error", "message": f"AI 服务暂时不可用：{exc}"})
 
+        return Response(
+            stream_with_context(generate()),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",  # 让 nginx 不要缓冲，否则前端拿不到逐字效果
+            },
+        )
+
+    # 兼容老客户端：同一套生成逻辑，收齐后一次性返回
     try:
-        seen_calls: dict[str, dict] = {}
-        for _round in range(CHAT_MAX_ROUNDS):
-            response = client.models.generate_content(model=CHAT_MODEL, contents=contents, config=config)
-            candidate = response.candidates[0] if response.candidates else None
-            content = candidate.content if candidate else None
-
-            calls = []
-            if content and content.parts:
-                for part in content.parts:
-                    fc = getattr(part, "function_call", None)
-                    if fc and getattr(fc, "name", None):
-                        calls.append(fc)
-
-            if not calls:
-                reply = (response.text or "").strip()
-                break
-
-            contents.append(content)
-            response_parts = []
-            for fc in calls:
-                call_args = dict(fc.args or {})
-                call_key = f"{fc.name}:{json.dumps(call_args, ensure_ascii=False, sort_keys=True)}"
-                tool_names.append(fc.name)
-                if call_key in seen_calls:
-                    # 同一工具同一参数重复调用：不再执行，直接告诉模型“查过了”
-                    card = act = None
-                    result = {
-                        "note": "相同参数的查询刚刚已经做过，请不要重复调用，直接用已有结果回答用户",
-                    }
-                else:
-                    result, card, act = chat_run_tool(fc.name, call_args, user)
-                    seen_calls[call_key] = result
-                    if card:
-                        cards.append(card)
-                    if act:
-                        action = act
-                response_parts.append(
-                    types.Part(
-                        function_response=types.FunctionResponse(name=fc.name, response=result)
-                    )
-                )
-            contents.append({"role": "user", "parts": response_parts})
-        else:
-            # 工具轮次用尽：关闭工具再问一次，强制它用已有结果作答
-            contents.append({
-                "role": "user",
-                "parts": [{"text": "请不要调用工具，直接根据上面查到的结果回答用户的问题。"}],
-            })
-            final_config = types.GenerateContentConfig(
-                system_instruction=CHAT_SYSTEM_PROMPT,
-                tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)],
-                tool_config=types.ToolConfig(
-                    function_calling_config=types.FunctionCallingConfig(mode="NONE")
-                ),
-            )
-            final_response = client.models.generate_content(model=CHAT_MODEL, contents=contents, config=final_config)
-            reply = (final_response.text or "").strip()
+        result = {"reply": "", "tools": [], "cards": [], "action": None}
+        for event, data in chat_generate(contents, user):
+            if event == "final":
+                result = data
     except Exception as exc:  # noqa: BLE001 - 上游模型错误统一转成 502
         return jsonify({"error": f"AI 服务暂时不可用：{exc}"}), 502
 
-    if not reply:
-        reply = "没查到可用信息，可以换一种说法再问一次。"
-
     return jsonify({
-        "reply": reply,
-        "tools": tool_names,
-        "cards": cards,
-        "action": action,
+        "reply": result["reply"],
+        "tools": result["tools"],
+        "cards": result["cards"],
+        "action": result["action"],
         "model": CHAT_MODEL,
         "logged_in": bool(user),
     })
