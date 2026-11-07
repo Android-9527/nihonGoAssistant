@@ -9,7 +9,6 @@
       <button class="flow-item" @click="goWords">1. {{ isEn() ? 'Words' : '单词' }}</button>
       <button class="flow-item" @click="goGrammar">2. {{ isEn() ? 'Grammar' : '语法' }}</button>
       <button class="flow-item" @click="goText">3. {{ isEn() ? 'Text' : '课文' }}</button>
-      <button class="flow-item" @click="goTest">4. {{ isEn() ? 'Test' : '测试' }}</button>
     </div>
   </section>
 </template>
@@ -47,9 +46,6 @@ export default {
     },
     goText() {
       this.$router.push(`/sentences?chapter=${this.chapter}`);
-    },
-    goTest() {
-      this.$router.push(`/test?chapter=${this.chapter}`);
     },
   },
   mounted() {

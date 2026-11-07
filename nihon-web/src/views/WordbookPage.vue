@@ -10,9 +10,27 @@
         <input v-model="keyword" type="text" :placeholder="isEn() ? 'Search kana / kanji / meaning...' : '搜索单词（假名/汉字/释义）...'" />
         <button type="submit" class="btn-primary">{{ isEn() ? 'Search' : '检索' }}</button>
       </form>
+
+      <!-- 每日背单词数量：同时是每次复习推送的词数上限 -->
+      <div class="review-setting">
+        <div class="setting-text">
+          <span class="setting-label">{{ isEn() ? 'Words per day' : '每日背单词数量' }}</span>
+          <span class="setting-sub">
+            {{ isEn() ? `Due today: ${dueCount} · this session: ${plannedCount}` : `今日到期 ${dueCount} 个 · 本次推送 ${plannedCount} 个` }}
+          </span>
+        </div>
+        <div class="setting-ops">
+          <input v-model.number="dailyLimit" class="limit-input" type="number" min="1" max="100" :aria-label="isEn() ? 'Words per day' : '每日背单词数量'" />
+          <button type="button" class="btn-save" :disabled="savingLimit" @click="saveLimit">
+            {{ savingLimit ? (isEn() ? 'Saving…' : '保存中…') : (isEn() ? 'Save' : '保存') }}
+          </button>
+          <span v-if="limitHint" class="limit-hint">{{ limitHint }}</span>
+        </div>
+      </div>
+
       <div class="tool-actions">
         <button class="btn-green" :disabled="!words.length" @click="goReview">
-          {{ isEn() ? `Review (${words.length})` : `开始复习 (${words.length})` }}
+          {{ isEn() ? `Review (${plannedCount})` : `开始复习 (${plannedCount})` }}
         </button>
         <button class="btn-blue" @click="goSelect">{{ isEn() ? 'Select words' : '去选词' }}</button>
       </div>
@@ -51,7 +69,20 @@ export default {
       keyword: '',
       searching: false,
       searchResults: [],
+      // 每日背单词数量（= 每次复习推送的词数上限），与后端 users.daily_word_limit 同步
+      dailyLimit: 30,
+      // 已保存到服务端的数量：只有它才决定真正推送多少，输入框改动在保存前不影响
+      savedLimit: 30,
+      dueCount: 0,
+      savingLimit: false,
+      limitHint: '',
     };
+  },
+  computed: {
+    // 本次复习实际会推送的词数：今日到期数与已保存的每日上限取小
+    plannedCount() {
+      return Math.min(this.dueCount, Number(this.savedLimit) || 0);
+    },
   },
   methods: {
     isEn() {
@@ -71,6 +102,43 @@ export default {
         this.errorText = error.message || '加载单词本失败';
       } finally {
         this.loading = false;
+      }
+    },
+    async loadSettings() {
+      try {
+        const res = await fetch('/api/wordbook/settings', { headers: authHeaders() });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '加载设置失败');
+        this.dailyLimit = data.daily_word_limit || 30;
+        this.savedLimit = this.dailyLimit;
+        this.dueCount = data.due_count || 0;
+      } catch (error) {
+        // 设置读取失败不阻塞单词本加载，沿用默认值
+      }
+    },
+    async saveLimit() {
+      const value = Number(this.dailyLimit);
+      if (!Number.isInteger(value) || value < 1 || value > 100) {
+        this.limitHint = this.isEn() ? 'Enter 1-100' : '请输入 1-100 的整数';
+        return;
+      }
+      this.savingLimit = true;
+      this.limitHint = '';
+      try {
+        const res = await fetch('/api/wordbook/settings', {
+          method: 'PUT',
+          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ daily_word_limit: value }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '保存失败');
+        this.dailyLimit = data.daily_word_limit;
+        this.savedLimit = data.daily_word_limit;
+        this.limitHint = this.isEn() ? 'Saved' : '已保存';
+      } catch (error) {
+        this.limitHint = error.message || '保存失败';
+      } finally {
+        this.savingLimit = false;
       }
     },
     async doSearch() {
@@ -101,6 +169,8 @@ export default {
         this.savedIds.add(w.id);
         if (!this.words.some((x) => x.id === w.id)) {
           this.words.push(w);
+          // 新词入表即为 mastery=0、今天到期，今日待复习数 +1
+          this.dueCount += 1;
         }
       } catch (error) {
         alert(error.message || '添加失败');
@@ -124,6 +194,7 @@ export default {
   },
   mounted() {
     this.loadWordbook();
+    this.loadSettings();
   },
 };
 </script>
@@ -151,6 +222,42 @@ export default {
   cursor: pointer;
 }
 .tool-actions { display: flex; gap: 8px; }
+
+/* 每日背单词数量设置 */
+.review-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.setting-text { display: flex; flex-direction: column; gap: 2px; }
+.setting-label { font-size: 14px; font-weight: 600; color: #0f172a; }
+.setting-sub { font-size: 12px; color: #64748b; }
+.setting-ops { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.limit-input {
+  width: 78px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 14px;
+  text-align: center;
+}
+.btn-save {
+  border: 0;
+  border-radius: 8px;
+  padding: 8px 14px;
+  background: #0f766e;
+  color: #fff;
+  cursor: pointer;
+  font-size: 14px;
+}
+.btn-save:disabled { background: #cbd5e1; cursor: not-allowed; }
+.limit-hint { font-size: 12px; color: #0f766e; }
 .btn-green {
   border: 0;
   border-radius: 10px;

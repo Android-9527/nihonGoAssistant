@@ -10,8 +10,11 @@
     <div v-if="loading" class="empty">{{ isEn() ? 'Loading...' : '加载中...' }}</div>
 
     <div v-else-if="noContent" class="empty-box">
-      <p>{{ isEn() ? 'Your wordbook is empty. Select some words first.' : '单词本还是空的，先去选词添加吧。' }}</p>
-      <button class="btn-back" type="button" @click="goSelect">{{ isEn() ? 'Select words' : '去选词' }}</button>
+      <p>{{ isEn() ? 'Nothing due today. Add more words, or come back tomorrow.' : '今天没有需要复习的单词，可以先补充单词，或明天再来。' }}</p>
+      <div class="done-actions">
+        <button class="btn-back" type="button" @click="goSelect">{{ isEn() ? 'Select words' : '去选词' }}</button>
+        <button class="btn-back" type="button" @click="goBack">{{ isEn() ? 'My wordbook' : '返回单词本' }}</button>
+      </div>
     </div>
 
     <template v-else-if="!finished">
@@ -22,11 +25,12 @@
             <div class="flash-front">
               <div class="flash-kana">{{ current.kana }}</div>
               <div class="flash-hint">{{ isEn() ? 'Tap to reveal' : '点击查看释义' }}</div>
-              <div v-if="current.reason" class="flash-reason">{{ current.reason }}</div>
             </div>
           </template>
           <template v-else>
             <div class="flash-back">
+              <!-- 翻面后保留假名，方便读音与释义对照 -->
+              <div class="flash-kana-back">{{ current.kana }}</div>
               <div v-if="current.kanji && current.kanji !== '/'" class="flash-kanji">{{ current.kanji }}</div>
               <div class="flash-meaning">{{ pickText(current.chinese, current.english) }}</div>
               <div v-if="current.example" class="flash-example">
@@ -99,8 +103,8 @@ export default {
     },
     async loadDeck() {
       try {
-        // 调度取词：到期旧词（上次忘记/到期复习）优先约 70%，新词随机补 30%
-        const res = await fetch('/api/wordbook/review?limit=30', { headers: authHeaders() });
+        // 每日推送取词：只取今日到期的词，按"熟练度低 → 到期早"排序，数量取用户设置
+        const res = await fetch('/api/wordbook/review', { headers: authHeaders() });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || '加载失败');
         if (!data.length) {
@@ -214,15 +218,8 @@ header h1 { margin: 0; color: #0f172a; }
 .flash-kana { font-size: 42px; font-weight: 700; color: #111827; }
 .flash-kanji { font-size: 22px; color: #475569; }
 .flash-hint { color: #64748b; font-size: 14px; }
-.flash-reason {
-  margin-top: 12px;
-  background: #fef3c7;
-  color: #92400e;
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-size: 12px;
-}
 .flash-back { display: flex; flex-direction: column; gap: 12px; align-items: center; }
+.flash-kana-back { font-size: 26px; font-weight: 600; color: #0f766e; }
 .flash-meaning { font-size: 22px; font-weight: 600; color: #111827; }
 .flash-example { display: flex; flex-direction: column; gap: 6px; }
 .ex-jp { font-size: 18px; color: #0f766e; line-height: 1.6; }

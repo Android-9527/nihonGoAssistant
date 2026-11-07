@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS users (
     email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     nickname TEXT NOT NULL DEFAULT '',
+    -- 每日背单词数量（每次复习推送的上限），用户可在单词本页修改
+    daily_word_limit INTEGER NOT NULL DEFAULT 30,
     created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
@@ -109,17 +111,6 @@ CREATE TABLE IF NOT EXISTS user_element_mastery (
     next_review_at TEXT,
     UNIQUE(user_id, element_type, element_id)
 );
-CREATE TABLE IF NOT EXISTS user_review_queue (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    element_type TEXT NOT NULL,
-    element_id INTEGER NOT NULL,
-    source TEXT NOT NULL DEFAULT 'wrong',
-    priority REAL NOT NULL DEFAULT 0,
-    due_at TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active',
-    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-);
 CREATE TABLE IF NOT EXISTS user_wordbook (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -130,8 +121,10 @@ CREATE TABLE IF NOT EXISTS user_wordbook (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_mastery_user ON user_element_mastery(user_id);
-CREATE INDEX IF NOT EXISTS idx_review_queue_user ON user_review_queue(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_wordbook_user ON user_wordbook(user_id);
+-- 复习队列已并入 user_element_mastery（next_review_at + mastery 足以推导），
+-- 这里保留 DROP 让旧库下次启动时自动清理遗留表（已备份，重复执行无副作用）
+DROP TABLE IF EXISTS user_review_queue;
 """
 
 
@@ -140,6 +133,9 @@ def ensure_schema() -> None:
     conn = get_db()
     try:
         conn.executescript(SCHEMA_SQL)
+        # 旧库补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表加字段，需显式迁移
+        if not column_exists(conn, "users", "daily_word_limit"):
+            conn.execute("ALTER TABLE users ADD COLUMN daily_word_limit INTEGER NOT NULL DEFAULT 30")
         conn.commit()
     finally:
         conn.close()
@@ -428,7 +424,7 @@ def llm_parse_json_response(text: str) -> dict:
     }
 
 
-def llm_call(sentence: str) -> dict:
+def llm_call(sentence: str, model: str | None = None) -> dict:
     client = llm_get_client()
     prompt = llm_build_prompt(sentence)
     config_kwargs = {"temperature": 0}
@@ -436,7 +432,7 @@ def llm_call(sentence: str) -> dict:
         config_kwargs["responseMimeType"] = "application/json"
 
     response = client.models.generate_content(
-        model=GENAI_MODEL,
+        model=model or GENAI_MODEL,
         contents=prompt,
         config=types.GenerateContentConfig(**config_kwargs),
     )
@@ -1238,18 +1234,8 @@ def test_submit():
                 (g.user["id"], element_type, element_id, new_mastery, correct_count, wrong_count, total, new_streak, now, next_review),
             )
 
-        # 任何一次作答都会把该元素的活动队列项标记为已完成（复习闭环）；
-        # 若本次为“忘记”，则重新入队，次日优先复习。
-        conn.execute(
-            "UPDATE user_review_queue SET status='done' WHERE user_id=? AND element_type=? AND element_id=? AND status='active'",
-            (g.user["id"], element_type, element_id),
-        )
-        if not correct_flag:
-            conn.execute(
-                "INSERT INTO user_review_queue (user_id, element_type, element_id, source, priority, due_at, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                (g.user["id"], element_type, element_id, "wrong", 100.0, next_review, "active", now),
-            )
-
+        # 单一数据源：作答只写 mastery 表。
+        # “要不要复习”看 next_review_at 是否到期，“先复习谁”看 mastery 大小。
         conn.commit()
         return jsonify({
             "mastery": round(new_mastery, 1),
@@ -1272,38 +1258,22 @@ def review_recommendations():
         now = now_str()
         items = []
 
+        # 测试页的"复习推荐"：没掌握（mastery<60）或已到期的元素都算候选，
+        # 排序与单词本一致：熟练度低的优先，其次到期早的优先。
         rows = conn.execute(
-            "SELECT element_type, element_id, source FROM user_review_queue "
-            "WHERE user_id=? AND status='active' AND due_at<=? ORDER BY priority DESC",
-            (g.user["id"], now),
+            "SELECT element_type, element_id, mastery FROM user_element_mastery "
+            "WHERE user_id=? AND (mastery<? OR next_review_at<=?) "
+            "ORDER BY mastery ASC, next_review_at ASC",
+            (g.user["id"], MASTERY_LOW, now),
         ).fetchall()
         for r in rows:
             items.append({
                 "element_type": r["element_type"],
                 "element_id": r["element_id"],
-                "source": "wrong",
-                "reason": "上次忘记，优先复习",
-            })
-
-        mrows = conn.execute(
-            "SELECT element_type, element_id, mastery, next_review_at FROM user_element_mastery "
-            "WHERE user_id=? AND (mastery<? OR next_review_at<=?)",
-            (g.user["id"], MASTERY_LOW, now),
-        ).fetchall()
-        seen = {(i["element_type"], i["element_id"]) for i in items}
-        for r in mrows:
-            key = (r["element_type"], r["element_id"])
-            if key in seen:
-                continue
-            reason = "掌握度较低" if r["mastery"] < MASTERY_LOW else "到期复习"
-            items.append({
-                "element_type": r["element_type"],
-                "element_id": r["element_id"],
                 "source": "due",
-                "reason": reason,
+                "reason": "掌握度较低，优先复习" if float(r["mastery"]) < MASTERY_LOW else "到期复习",
                 "mastery": round(float(r["mastery"]), 1),
             })
-            seen.add(key)
 
         return jsonify(items[:limit])
     finally:
@@ -1361,21 +1331,25 @@ def get_wordbook():
 @app.route("/api/wordbook/review", methods=["GET"])
 @require_auth
 def get_wordbook_review():
-    """调度取词：到期旧词（忘记/到期）优先约 70%，未到期新词随机补 30%。
+    """每日推送取词：只推到期的词，按"熟练度低优先 → 到期早优先"排序。
 
-    到期来源：
-      1) user_review_queue 中 active 且 due_at<=now 的词（上次忘记被重新入队，priority 高在前）
-      2) user_element_mastery 中 next_review_at<=now 或 mastery<MASTERY_LOW 的词（到期复习）
-    新词来源：词本中既未到期也非低掌握的词（含从未复习过的新收藏词），随机抽取补足。
+    数据源只有 user_element_mastery：
+      到期   = next_review_at 的日期 <= 今天（按日期比较，今天任何时刻都算到期）
+      排序   = mastery ASC（越小越优先）, next_review_at ASC（越早越优先）
+      数量   = limit 参数优先，否则取用户设置 users.daily_word_limit
+    新加入单词本的词以 mastery=0、next_review_at=今天 入表，当天即可被推送。
     """
-    limit = request.args.get("limit", type=int) or 30
-    limit = max(1, min(limit, 100))
+    limit_arg = request.args.get("limit", type=int)
     user_id = g.user["id"]
     conn = get_db()
     try:
         word_table = pick_table(conn, "words", "word")
         tts_expr = tts_audio_id_expr(conn, "word", "w.id")
-        now = now_str()
+
+        # 每日数量：请求参数优先，否则读用户设置
+        urow = conn.execute("SELECT daily_word_limit FROM users WHERE id = ?", (user_id,)).fetchone()
+        default_limit = int(urow["daily_word_limit"]) if urow and urow["daily_word_limit"] else 30
+        limit = max(1, min(limit_arg or default_limit, 100))
 
         # 用户词本全部单词
         rows = conn.execute(
@@ -1391,53 +1365,85 @@ def get_wordbook_review():
         for item in book:
             item["kanji"], item["chinese"] = clean_word_display(item.get("kanji"), item.get("chinese"))
 
-        # 到期词 1：复习队列中 active 且到期的（忘记过的优先，priority 降序）
-        qrows = conn.execute(
-            "SELECT element_id FROM user_review_queue "
-            "WHERE user_id=? AND element_type='word' AND status='active' AND due_at<=? "
-            "ORDER BY priority DESC, due_at ASC",
-            (user_id, now),
+        # 取词规则（单一数据源 = user_element_mastery）：
+        #   只取已到期的（next_review_at 的日期 <= 今天）
+        #   排序：熟练度低的最优先，其次是到期时间更早的
+        #   截断：每日数量 limit
+        picked_rows = conn.execute(
+            f"SELECT w.id, m.mastery FROM {word_table} w "
+            "JOIN user_wordbook uw ON uw.word_id = w.id AND uw.user_id = ? "
+            "LEFT JOIN user_element_mastery m ON m.user_id = uw.user_id "
+            "  AND m.element_type = 'word' AND m.element_id = w.id "
+            "WHERE m.id IS NULL "
+            "  OR date(m.next_review_at) <= date('now','localtime') "
+            "ORDER BY COALESCE(m.mastery, 0) ASC, COALESCE(m.next_review_at, '') ASC, w.id ASC "
+            "LIMIT ?",
+            (user_id, limit),
         ).fetchall()
-        due_ids = []
-        due_reason = {}
-        for r in qrows:
-            due_ids.append(r["element_id"])
-            due_reason[r["element_id"]] = "上次忘记，优先复习"
 
-        # 到期词 2：掌握度低 / 到期未复习的
-        mrows = conn.execute(
-            "SELECT element_id FROM user_element_mastery "
-            "WHERE user_id=? AND element_type='word' AND (mastery<? OR next_review_at<=?)",
-            (user_id, MASTERY_LOW, now),
-        ).fetchall()
-        for r in mrows:
-            if r["element_id"] not in due_reason:
-                due_ids.append(r["element_id"])
-                due_reason[r["element_id"]] = "到期复习"
-
-        due_set = set(due_ids)
-        due_words = [b for b in book if b["id"] in due_set]          # 保持词本顺序
-        new_words = [b for b in book if b["id"] not in due_set]       # 未到期/从未复习
-
-        due_quota = int(round(limit * 0.7))
-        new_quota = limit - due_quota
-        if len(due_words) < due_quota:
-            # 到期词不足时，剩余配额全部让给新词
-            new_quota += due_quota - len(due_words)
-            due_quota = len(due_words)
-
-        picked = due_words[:due_quota] if due_quota else []
-        if new_quota > 0 and new_words:
-            # 新词随机抽取补足（random.sample 无序抽样）
-            picked += random.sample(new_words, min(new_quota, len(new_words)))
-        elif len(due_words) > due_quota:
-            # 到期词太多且没有新词可补时，多取到期词填满
-            picked = due_words[:limit]
-
-        for item in picked:
+        book_by_id = {b["id"]: b for b in book}
+        picked = []
+        for r in picked_rows:
+            item = book_by_id.get(r["id"])
+            if not item:
+                continue
+            item["reason"] = (
+                "掌握度较低，优先复习" if float(r["mastery"]) < MASTERY_LOW else "到期复习"
+            )
             item["example"] = pick_word_example(conn, item["id"])
-            item["reason"] = due_reason.get(item["id"], "新词")
+            picked.append(item)
         return jsonify(picked)
+    finally:
+        conn.close()
+
+
+@app.route("/api/wordbook/settings", methods=["GET"])
+@require_auth
+def get_wordbook_settings():
+    """单词本复习设置：每日背单词数量 + 今日到期数量（供页面展示）。"""
+    user_id = g.user["id"]
+    conn = get_db()
+    try:
+        urow = conn.execute("SELECT daily_word_limit FROM users WHERE id = ?", (user_id,)).fetchone()
+        daily = int(urow["daily_word_limit"]) if urow and urow["daily_word_limit"] else 30
+        word_table = pick_table(conn, "words", "word")
+        stat = conn.execute(
+            f"SELECT count(*) AS total, "
+            "sum(CASE WHEN m.id IS NULL OR (m.next_review_at IS NOT NULL "
+            "  AND date(m.next_review_at) <= date('now','localtime')) THEN 1 ELSE 0 END) AS due "
+            f"FROM {word_table} w JOIN user_wordbook uw ON uw.word_id = w.id AND uw.user_id = ? "
+            "LEFT JOIN user_element_mastery m ON m.user_id = uw.user_id "
+            "  AND m.element_type = 'word' AND m.element_id = w.id",
+            (user_id,),
+        ).fetchone()
+        return jsonify({
+            "daily_word_limit": daily,
+            "due_count": int(stat["due"] or 0),
+            "total_count": int(stat["total"] or 0),
+        })
+    finally:
+        conn.close()
+
+
+@app.route("/api/wordbook/settings", methods=["PUT"])
+@require_auth
+def update_wordbook_settings():
+    """修改每日背单词数量（1-100），该值同时是每次复习推送的词数上限。"""
+    payload = request.get_json(silent=True) or {}
+    try:
+        value = int(payload.get("daily_word_limit"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "daily_word_limit 需要是整数"}), 400
+    if not 1 <= value <= 100:
+        return jsonify({"error": "每日背单词数量需要在 1-100 之间"}), 400
+    conn = get_db()
+    try:
+        conn.execute(
+            "UPDATE users SET daily_word_limit = ?, updated_at = ? WHERE id = ?",
+            (value, now_str(), g.user["id"]),
+        )
+        conn.commit()
+        return jsonify({"ok": True, "daily_word_limit": value})
     finally:
         conn.close()
 
@@ -1460,9 +1466,17 @@ def add_wordbook():
         ).fetchone()
         if not row:
             return jsonify({"error": "单词不存在"}), 404
+        now = now_str()
         conn.execute(
             "INSERT OR IGNORE INTO user_wordbook (user_id, word_id, chapter, created_at) VALUES (?,?,?,?)",
-            (g.user["id"], word_id, row["chapter"], now_str()),
+            (g.user["id"], word_id, row["chapter"], now),
+        )
+        # 新加入的词立刻进入复习池：熟练度 0、今天到期 → 当天就能出现在每日推送里。
+        # INSERT OR IGNORE 保证重复加入不会覆盖已有学习进度。
+        conn.execute(
+            "INSERT OR IGNORE INTO user_element_mastery "
+            "(user_id, element_type, element_id, mastery, next_review_at) VALUES (?, 'word', ?, 0, ?)",
+            (g.user["id"], word_id, now),
         )
         conn.commit()
         return jsonify({"ok": True, "word_id": word_id})
@@ -1484,6 +1498,568 @@ def remove_wordbook(word_id):
         return jsonify({"ok": True, "word_id": word_id})
     finally:
         conn.close()
+
+
+# ---------- AI 学习助手：/api/chat（Gemini function calling） ----------
+# 三条约定：
+# 1. 模型只负责“挑工具 + 组织语言”，课本数据和用户数据一律由下面的工具函数查库后回填；
+# 2. 工具结果必须带 chapter / grammar_id / word_id，前端据此跳详情页，也让模型有据可依；
+# 3. 任何写操作只生成“待确认”提案，绝不在这里落库。
+CHAT_MODEL = os.getenv("GENAI_CHAT_MODEL", "gemini-3.8-flash")
+CHAT_MAX_ROUNDS = 3               # 一次提问最多几轮工具调用
+CHAT_HISTORY_LIMIT = 8            # 客户端最多携带的历史轮数
+CHAT_MAX_MESSAGE_CHARS = 800      # 单条用户消息长度上限
+CHAT_RATE_LIMIT = 20              # 每个身份每分钟最多请求次数
+CHAT_RATE_WINDOW_SECONDS = 60
+CHAT_RATE_BUCKETS: dict[str, list[float]] = {}
+CHAT_RATE_LOCK = threading.Lock()
+
+CHAT_SYSTEM_PROMPT = (
+    "你是「NihonGo Assistant」里的日语学习助手，服务对象是正在学《大家的日语》初级1、2册的学习者。\n"
+    "\n"
+    "【铁律】\n"
+    "1. 语法、单词、课文、学习进度这类问题，只能依据工具返回的数据回答；工具没查到就直说"
+    "「课本里没查到」，绝不编造语法点、章节号或例句。\n"
+    "2. 引用课本语法时必须带上章节与编号，例如「第12章 · Grammar 3」。\n"
+    "3. 你可以在课本结论之上补充讲解、对比、举例，但核心结论必须和工具结果一致，"
+    "补充内容要显式标注为「补充说明」。\n"
+    "4. 修改设置只能调用 set_daily_limit 生成待确认提案，禁止声称已经改好，要提示用户去点确认。\n"
+    "5. 用户用中文提问就用中文答，用英文提问就用英文答；回答简洁、分点。\n"
+    "6. 与日语学习或本应用无关的请求，礼貌拒绝并把话题拉回学习。\n"
+    "7. 一次回答通常只调用 1 次工具，最多 2 次；拿到工具结果后必须直接作答，"
+    "不要为了补充细节反复调用同一个工具。\n"
+    "\n"
+    "【应用功能清单】\n"
+    "- 课本：初级1/2 共 50 章，每章分「单词 / 语法 / 课文」三部分。\n"
+    "- 单词本：在章节里收藏单词，按掌握度与到期时间排复习队列。\n"
+    "- 复习：翻卡自测，「记得 / 忘记」会更新掌握度和下次复习时间。\n"
+    "- 单词本设置：可设置「每日背单词数量」，也就是每次推送的复习词数上限（1-100）。\n"
+    "- 语法查询：输入日语句子，返回课本中最相关的语法点。\n"
+    "- 单词检索：按假名 / 汉字 / 中文 / 英文查单词。\n"
+    "- 多语言：界面支持中文 / English 切换。\n"
+)
+
+CHAT_TOOL_DECLARATIONS = [
+    types.FunctionDeclaration(
+        name="analyze_sentence",
+        description=(
+            "分析一句日语的语法，并返回《大家的日语》初级1/2 课本里最相关的语法点。"
+            "用户给出日语句子、要求语法分解或判断用了什么句型时调用。"
+            "调用时请同时给出你自己判断的核心句型 grammar_pattern（日文模板，如「名詞(場所)へ 行きます」）"
+            "和 grammar_explanation（一句中文解释），工具会据此检索课本，省去二次解析。"
+        ),
+        parameters=types.Schema(
+            type="OBJECT",
+            properties={
+                "sentence": types.Schema(type="STRING", description="要分析的日语句子原文"),
+                "grammar_pattern": types.Schema(
+                    type="STRING", description="你判断的核心句型模板（日文），可为空"
+                ),
+                "grammar_explanation": types.Schema(
+                    type="STRING", description="你判断的语法功能说明（中文一句话），可为空"
+                ),
+            },
+            required=["sentence"],
+        ),
+    ),
+    types.FunctionDeclaration(
+        name="search_grammar",
+        description=(
+            "按关键词或中文描述检索课本语法点（如「て形」「表示请求」「第12章的语法」）。"
+            "用户问某个语法是什么、在哪一章、怎么用，且没有给出具体句子时调用。"
+        ),
+        parameters=types.Schema(
+            type="OBJECT",
+            properties={
+                "keyword": types.Schema(type="STRING", description="语法关键词或中文描述"),
+            },
+            required=["keyword"],
+        ),
+    ),
+    types.FunctionDeclaration(
+        name="search_word",
+        description="按假名、汉字、中文或英文检索课本单词，返回词条与所属章节。",
+        parameters=types.Schema(
+            type="OBJECT",
+            properties={
+                "term": types.Schema(type="STRING", description="要查的单词（假名/汉字/中文均可）"),
+            },
+            required=["term"],
+        ),
+    ),
+    types.FunctionDeclaration(
+        name="today_summary",
+        description=(
+            "读取当前用户的学习数据，总结今天复习了多少词、还有多少到期、哪些词最容易忘。"
+            "用户问今日学习情况、复习进度时调用；未登录时不可用。"
+        ),
+        parameters=types.Schema(type="OBJECT", properties={}),
+    ),
+    types.FunctionDeclaration(
+        name="get_settings",
+        description="读取当前用户的单词本设置（每日背单词数量）以及词本总数、今日到期数。",
+        parameters=types.Schema(type="OBJECT", properties={}),
+    ),
+    types.FunctionDeclaration(
+        name="set_daily_limit",
+        description=(
+            "当用户要求修改「每日背单词数量」时调用。只生成待确认提案，不会真的写入；"
+            "必须提示用户在界面上点击确认后才会生效。"
+        ),
+        parameters=types.Schema(
+            type="OBJECT",
+            properties={
+                "limit": types.Schema(type="INTEGER", description="新的每日背单词数量，取值 1-100"),
+            },
+            required=["limit"],
+        ),
+    ),
+]
+
+
+def chat_rate_allow(identity: str) -> bool:
+    """简单的滑动窗口限流，防止一次会话把接口打爆。"""
+    now = time.time()
+    with CHAT_RATE_LOCK:
+        bucket = [t for t in CHAT_RATE_BUCKETS.get(identity, []) if t > now - CHAT_RATE_WINDOW_SECONDS]
+        if len(bucket) >= CHAT_RATE_LIMIT:
+            CHAT_RATE_BUCKETS[identity] = bucket
+            return False
+        bucket.append(now)
+        CHAT_RATE_BUCKETS[identity] = bucket
+        # 顺手清理过期身份，避免字典无限增长
+        if len(CHAT_RATE_BUCKETS) > 2000:
+            cutoff = now - CHAT_RATE_WINDOW_SECONDS
+            for key in [k for k, v in CHAT_RATE_BUCKETS.items() if not v or v[-1] <= cutoff]:
+                CHAT_RATE_BUCKETS.pop(key, None)
+        return True
+
+
+def chat_tool_analyze_sentence(
+    user: dict | None,
+    sentence: str,
+    grammar_pattern: str = "",
+    grammar_explanation: str = "",
+) -> dict:
+    """优先命中课本原句（零 LLM、最可靠）；否则用主模型给出的句型线索检索课本语法。
+
+    只有主模型没给线索时，才退回“自己调一次 LLM 解析”的老链路。
+    """
+    sentence = (sentence or "").strip()
+    if not sentence:
+        return {"error": "句子为空"}
+    if len(sentence) > 300:
+        return {"error": "句子太长，请控制在 300 字以内"}
+
+    conn = get_db()
+    try:
+        jp_col, _seg_col, _group_col = sentence_cols(conn)
+        row = conn.execute(
+            f"SELECT id, chapter, {jp_col} AS japanese FROM sentence WHERE {jp_col} = ? LIMIT 1",
+            (sentence,),
+        ).fetchone()
+        if row:
+            grammar_rows = conn.execute(
+                "SELECT DISTINCT g.id, g.chapter, g.template, g.explanation "
+                "FROM sentence_word_grammar st JOIN grammar g ON g.id = st.grammar_id "
+                "WHERE st.sentence_id = ? ORDER BY g.chapter, g.id LIMIT 5",
+                (row["id"],),
+            ).fetchall()
+            matches = [
+                {
+                    "chapter": r["chapter"],
+                    "grammar_id": r["id"],
+                    "template": r["template"],
+                    "explanation": r["explanation"],
+                    "final_score": 1.0,
+                }
+                for r in grammar_rows
+            ]
+            return {
+                "source": "textbook_sentence",
+                "sentence": sentence,
+                "sentence_id": row["id"],
+                "chapter": row["chapter"],
+                "analysis": {"grammar_pattern": "", "grammar_explanation": ""},
+                "matches": matches,
+                "note": "这句是课本原句，matches 来自该句的分词语法标注",
+            }
+    finally:
+        conn.close()
+
+    pattern = (grammar_pattern or "").strip()
+    explanation = (grammar_explanation or "").strip()
+    if pattern or explanation:
+        # 主模型已经给出句型判断，这里只做课本检索（毫秒级）
+        results = retrieve_top_grammar(pattern, explanation, top_k=3)
+        return {
+            "source": "model_analysis",
+            "sentence": sentence,
+            "analysis": {"grammar_pattern": pattern, "grammar_explanation": explanation},
+            "matches": results,
+            "note": "句型由主模型判断，matches 是课本中template/explanation 最接近的语法点",
+        }
+
+    cached = grammar_search_cache_get(sentence)
+    if cached:
+        payload = cached
+    else:
+        llm_result = llm_call(sentence, model=CHAT_MODEL)
+        payload = {
+            "sentence": sentence,
+            "llm": llm_result,
+            "results": retrieve_top_grammar(
+                llm_result.get("grammar_pattern", ""),
+                llm_result.get("grammar_explanation", ""),
+                top_k=3,
+            ),
+        }
+        grammar_search_cache_set(sentence, payload)
+
+    return {
+        "source": "llm_analysis",
+        "sentence": sentence,
+        "analysis": payload.get("llm") or {},
+        "matches": payload.get("results") or [],
+        "note": "句子不在课本原文里，analysis 是模型解析，matches 是课本中语义最接近的语法点",
+    }
+
+
+def chat_tool_search_grammar(user: dict | None, keyword: str) -> dict:
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return {"error": "关键词为空"}
+    like = f"%{keyword}%"
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT id, chapter, template, explanation, template_en, explanation_en FROM grammar "
+            "WHERE template LIKE ? OR explanation LIKE ? OR template_en LIKE ? OR explanation_en LIKE ? "
+            "ORDER BY chapter, id LIMIT 6",
+            (like, like, like, like),
+        ).fetchall()
+        seen = {r["id"]: dict(r) for r in rows}
+        if len(seen) < 3:
+            # 关键词可能是分词表里的语法词（如「て形」），再用 grammar_word 补一轮
+            extra = conn.execute(
+                "SELECT DISTINCT g.id, g.chapter, g.template, g.explanation, g.template_en, g.explanation_en "
+                "FROM grammar_word gw JOIN grammar g ON g.id = gw.grammar_id "
+                "WHERE gw.word LIKE ? ORDER BY g.chapter, g.id LIMIT 6",
+                (like,),
+            ).fetchall()
+            for r in extra:
+                seen.setdefault(r["id"], dict(r))
+    finally:
+        conn.close()
+
+    items = [
+        {
+            "chapter": r["chapter"],
+            "grammar_id": r["id"],
+            "template": r["template"],
+            "explanation": r["explanation"],
+            "template_en": r.get("template_en"),
+            "explanation_en": r.get("explanation_en"),
+            "final_score": None,
+        }
+        for r in list(seen.values())[:6]
+    ]
+    return {"keyword": keyword, "count": len(items), "items": items}
+
+
+def chat_tool_search_word(user: dict | None, term: str) -> dict:
+    term = (term or "").strip()
+    if not term:
+        return {"error": "关键词为空"}
+    like = f"%{term}%"
+    conn = get_db()
+    try:
+        word_table = pick_table(conn, "words", "word")
+        rows = conn.execute(
+            f"SELECT id, kana, kanji, chinese, english, chapter FROM {word_table} "
+            "WHERE kana LIKE ? OR kanji LIKE ? OR chinese LIKE ? OR english LIKE ? "
+            "ORDER BY chapter, id LIMIT 6",
+            (like, like, like, like),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    items = []
+    for r in rows:
+        kanji, chinese = clean_word_display(r["kanji"], r["chinese"])
+        items.append(
+            {
+                "word_id": r["id"],
+                "kana": r["kana"],
+                "kanji": kanji,
+                "chinese": chinese,
+                "english": r["english"],
+                "chapter": r["chapter"],
+            }
+        )
+    return {"term": term, "count": len(items), "items": items}
+
+
+def chat_tool_today_summary(user: dict | None) -> dict:
+    if not user:
+        return {"error": "需要登录后才能读取学习进度"}
+    uid = user["id"]
+    conn = get_db()
+    try:
+        word_table = pick_table(conn, "words", "word")
+        stat = conn.execute(
+            f"SELECT count(*) AS total, "
+            "sum(CASE WHEN m.id IS NULL OR (m.next_review_at IS NOT NULL "
+            "  AND date(m.next_review_at) <= date('now','localtime')) THEN 1 ELSE 0 END) AS due "
+            f"FROM {word_table} w JOIN user_wordbook uw ON uw.word_id = w.id AND uw.user_id = ? "
+            "LEFT JOIN user_element_mastery m ON m.user_id = uw.user_id "
+            "  AND m.element_type = 'word' AND m.element_id = w.id",
+            (uid,),
+        ).fetchone()
+        reviewed_today = conn.execute(
+            "SELECT count(*) AS n FROM user_element_mastery m "
+            "JOIN user_wordbook uw ON uw.user_id = m.user_id AND uw.word_id = m.element_id "
+            "WHERE m.user_id = ? AND m.element_type = 'word' "
+            "AND date(m.last_reviewed_at) = date('now','localtime')",
+            (uid,),
+        ).fetchone()
+        weak_rows = conn.execute(
+            f"SELECT w.id, w.kana, w.kanji, w.chinese, w.english, m.mastery, m.wrong_count, m.next_review_at "
+            f"FROM {word_table} w JOIN user_element_mastery m "
+            "  ON m.element_type = 'word' AND m.element_id = w.id AND m.user_id = ? "
+            "WHERE w.id IN (SELECT word_id FROM user_wordbook WHERE user_id = ?) "
+            "ORDER BY m.wrong_count DESC, m.mastery ASC, m.next_review_at ASC LIMIT 5",
+            (uid, uid),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    weak = []
+    for r in weak_rows:
+        kanji, chinese = clean_word_display(r["kanji"], r["chinese"])
+        weak.append(
+            {
+                "word_id": r["id"],
+                "kana": r["kana"],
+                "kanji": kanji,
+                "chinese": chinese,
+                "english": r["english"],
+                "mastery": r["mastery"],
+                "wrong_count": r["wrong_count"],
+                "next_review_at": r["next_review_at"],
+            }
+        )
+
+    return {
+        "total_words": int(stat["total"] or 0),
+        "due_count": int(stat["due"] or 0),
+        "reviewed_today": int(reviewed_today["n"] or 0),
+        "weak_words": weak,
+        "today": datetime.now().strftime("%Y-%m-%d"),
+    }
+
+
+def chat_tool_get_settings(user: dict | None) -> dict:
+    if not user:
+        return {"error": "需要登录后才能读取设置"}
+    uid = user["id"]
+    conn = get_db()
+    try:
+        urow = conn.execute("SELECT daily_word_limit FROM users WHERE id = ?", (uid,)).fetchone()
+        daily = int(urow["daily_word_limit"]) if urow and urow["daily_word_limit"] else 30
+        word_table = pick_table(conn, "words", "word")
+        stat = conn.execute(
+            f"SELECT count(*) AS total, "
+            "sum(CASE WHEN m.id IS NULL OR (m.next_review_at IS NOT NULL "
+            "  AND date(m.next_review_at) <= date('now','localtime')) THEN 1 ELSE 0 END) AS due "
+            f"FROM {word_table} w JOIN user_wordbook uw ON uw.word_id = w.id AND uw.user_id = ? "
+            "LEFT JOIN user_element_mastery m ON m.user_id = uw.user_id "
+            "  AND m.element_type = 'word' AND m.element_id = w.id",
+            (uid,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return {
+        "daily_word_limit": daily,
+        "total_words": int(stat["total"] or 0),
+        "due_count": int(stat["due"] or 0),
+    }
+
+
+def chat_tool_set_daily_limit(user: dict | None, limit) -> dict:
+    """只产出提案：真正的写入由前端确认后走 PUT /api/wordbook/settings。"""
+    if not user:
+        return {"error": "需要登录后才能修改设置"}
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        return {"error": "limit 需要是 1-100 的整数"}
+    if not 1 <= value <= 100:
+        return {"error": "每日背单词数量需要在 1-100 之间"}
+    return {
+        "needs_confirmation": True,
+        "field": "daily_word_limit",
+        "value": value,
+        "note": "尚未写入，必须由用户在界面上确认",
+        "_card": {"type": "confirm_limit", "value": value},
+        "_action": {"type": "set_daily_limit", "value": value},
+    }
+
+
+CHAT_TOOL_HANDLERS = {
+    "analyze_sentence": chat_tool_analyze_sentence,
+    "search_grammar": chat_tool_search_grammar,
+    "search_word": chat_tool_search_word,
+    "today_summary": chat_tool_today_summary,
+    "get_settings": chat_tool_get_settings,
+    "set_daily_limit": chat_tool_set_daily_limit,
+}
+
+
+def chat_run_tool(name: str, args: dict, user: dict | None) -> tuple[dict, dict | None, dict | None]:
+    """执行工具，返回 (给模型看的结果, 前端卡片, 待确认动作)。"""
+    handler = CHAT_TOOL_HANDLERS.get(name)
+    if not handler:
+        return {"error": f"未知工具 {name}"}, None, None
+    try:
+        raw = handler(user, **args)
+    except TypeError:
+        # 模型偶尔会漏参数或给错类型，退化成不带参数调用
+        try:
+            raw = handler(user)
+        except Exception as exc:  # noqa: BLE001 - 工具失败不应中断整轮对话
+            return {"error": f"工具执行失败：{exc}"}, None, None
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"工具执行失败：{exc}"}, None, None
+
+    card = raw.pop("_card", None) if isinstance(raw, dict) else None
+    action = raw.pop("_action", None) if isinstance(raw, dict) else None
+
+    # 按工具类型生成前端结构化卡片（结果里已带 chapter/grammar_id/word_id，可直接跳详情）
+    if card is None and isinstance(raw, dict):
+        items = raw.get("items") or []
+        if name == "analyze_sentence" and raw.get("matches"):
+            card = {"type": "grammar", "title": "课本语法匹配", "items": raw["matches"]}
+        elif name == "search_grammar" and items:
+            card = {"type": "grammar", "title": "课本语法检索", "items": items}
+        elif name == "search_word" and items:
+            card = {"type": "word", "title": "课本单词检索", "items": items}
+        elif name == "today_summary" and "total_words" in raw:
+            card = {
+                "type": "summary",
+                "title": "今日学习总结",
+                "data": {k: raw.get(k) for k in ("total_words", "due_count", "reviewed_today", "today")},
+            }
+        elif name == "get_settings" and "daily_word_limit" in raw:
+            card = {"type": "settings", "title": "单词本设置", "data": raw}
+
+    return raw, card, action
+
+
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    """AI 学习助手：一次请求内完成“模型思考 → 调工具 → 组织回答”。"""
+    payload = request.get_json(silent=True) or {}
+    message = str(payload.get("message") or "").strip()[:CHAT_MAX_MESSAGE_CHARS]
+    if not message:
+        return jsonify({"error": "message is required"}), 400
+
+    user = get_current_user()
+    identity = f"user:{user['id']}" if user else f"ip:{request.remote_addr or 'unknown'}"
+    if not chat_rate_allow(identity):
+        return jsonify({"error": "提问太快了，请稍等一会儿再试"}), 429
+
+    contents = []
+    for item in (payload.get("history") or [])[-CHAT_HISTORY_LIMIT:]:
+        role = "model" if str(item.get("role")) == "model" else "user"
+        text = str(item.get("text") or "").strip()[:CHAT_MAX_MESSAGE_CHARS]
+        if text:
+            contents.append({"role": role, "parts": [{"text": text}]})
+    contents.append({"role": "user", "parts": [{"text": message}]})
+
+    config = types.GenerateContentConfig(
+        system_instruction=CHAT_SYSTEM_PROMPT,
+        tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)],
+    )
+
+    client = llm_get_client()
+    tool_names: list[str] = []
+    cards: list[dict] = []
+    action = None
+    reply = ""
+
+    try:
+        seen_calls: dict[str, dict] = {}
+        for _round in range(CHAT_MAX_ROUNDS):
+            response = client.models.generate_content(model=CHAT_MODEL, contents=contents, config=config)
+            candidate = response.candidates[0] if response.candidates else None
+            content = candidate.content if candidate else None
+
+            calls = []
+            if content and content.parts:
+                for part in content.parts:
+                    fc = getattr(part, "function_call", None)
+                    if fc and getattr(fc, "name", None):
+                        calls.append(fc)
+
+            if not calls:
+                reply = (response.text or "").strip()
+                break
+
+            contents.append(content)
+            response_parts = []
+            for fc in calls:
+                call_args = dict(fc.args or {})
+                call_key = f"{fc.name}:{json.dumps(call_args, ensure_ascii=False, sort_keys=True)}"
+                tool_names.append(fc.name)
+                if call_key in seen_calls:
+                    # 同一工具同一参数重复调用：不再执行，直接告诉模型“查过了”
+                    card = act = None
+                    result = {
+                        "note": "相同参数的查询刚刚已经做过，请不要重复调用，直接用已有结果回答用户",
+                    }
+                else:
+                    result, card, act = chat_run_tool(fc.name, call_args, user)
+                    seen_calls[call_key] = result
+                    if card:
+                        cards.append(card)
+                    if act:
+                        action = act
+                response_parts.append(
+                    types.Part(
+                        function_response=types.FunctionResponse(name=fc.name, response=result)
+                    )
+                )
+            contents.append({"role": "user", "parts": response_parts})
+        else:
+            # 工具轮次用尽：关闭工具再问一次，强制它用已有结果作答
+            contents.append({
+                "role": "user",
+                "parts": [{"text": "请不要调用工具，直接根据上面查到的结果回答用户的问题。"}],
+            })
+            final_config = types.GenerateContentConfig(
+                system_instruction=CHAT_SYSTEM_PROMPT,
+                tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)],
+                tool_config=types.ToolConfig(
+                    function_calling_config=types.FunctionCallingConfig(mode="NONE")
+                ),
+            )
+            final_response = client.models.generate_content(model=CHAT_MODEL, contents=contents, config=final_config)
+            reply = (final_response.text or "").strip()
+    except Exception as exc:  # noqa: BLE001 - 上游模型错误统一转成 502
+        return jsonify({"error": f"AI 服务暂时不可用：{exc}"}), 502
+
+    if not reply:
+        reply = "没查到可用信息，可以换一种说法再问一次。"
+
+    return jsonify({
+        "reply": reply,
+        "tools": tool_names,
+        "cards": cards,
+        "action": action,
+        "model": CHAT_MODEL,
+        "logged_in": bool(user),
+    })
 
 
 if __name__ == "__main__":

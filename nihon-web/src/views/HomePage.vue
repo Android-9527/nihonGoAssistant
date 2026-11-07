@@ -16,6 +16,19 @@
         <p>{{ isEn() ? 'Collect words from chapters, then review them anytime.' : '从各单元收藏单词，随时翻卡复习。' }}</p>
         <div class="wordbook-badge">{{ wordbookBadge }}</div>
       </article>
+
+      <!-- AI 学习助手入口：对话式语法分解 / 学习总结 / 设置调整 -->
+      <article class="module-card chat-card" @click="go('/chat')">
+        <h2>{{ isEn() ? 'AI Study Assistant' : 'AI 学习助手' }}</h2>
+        <p>
+          {{
+            isEn()
+              ? 'Chat about grammar, tricky words, today’s progress and app settings.'
+              : '对话式语法分解、易忘词回顾、今日学习总结与设置调整。'
+          }}
+        </p>
+        <div class="chat-badge">{{ isEn() ? 'New' : '新功能' }}</div>
+      </article>
     </div>
 
     <section class="word-search-panel">
@@ -309,6 +322,23 @@ export default {
   display: inline-block;
   background: #e0f2fe;
   color: #0369a1;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* AI 学习助手卡片：与单词本卡片区分，用青绿主色 */
+.chat-card {
+  border-color: #99f6e4;
+  background: linear-gradient(180deg, #ffffff, #f0fdfa);
+}
+
+.chat-badge {
+  margin-top: 10px;
+  display: inline-block;
+  background: #ccfbf1;
+  color: #0f766e;
   border-radius: 999px;
   padding: 4px 12px;
   font-size: 12px;
