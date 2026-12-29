@@ -40,6 +40,7 @@ const router = createRouter({
     { path: '/grammar', name: 'grammar', component: GrammarPage },
     { path: '/grammar/:id', name: 'grammar-detail', component: GrammarDetail },
     { path: '/donate', redirect: '/home' },
+    { path: '/journal/:slug?', name: 'journal', component: () => import('../views/JournalPage.vue') },
     { path: '/about', name: 'about', component: AboutPage },
     { path: '/about/project', name: 'about-project', component: AboutProjectPage },
     { path: '/about/author', name: 'about-author', component: AboutAuthorPage },

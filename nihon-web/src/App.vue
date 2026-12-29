@@ -1,5 +1,8 @@
 <template>
   <div class="layout">
+    <RouterLink v-if="$route.name === 'home'" class="journal-link" to="/journal">
+      theoryRob 的见闻录 <span aria-hidden="true">→</span>
+    </RouterLink>
     <header class="topbar">
       <h1 class="brand">NihonGo Assistant</h1>
       <nav class="nav">
@@ -37,3 +40,15 @@ export default {
   },
 };
 </script>
+
+<style scoped>
+.journal-link {
+  padding: 9px 20px;
+  text-align: center;
+  color: #334155;
+  background: #faf8f2;
+  font: 16px/1.5 Georgia, "Songti SC", serif;
+  text-decoration: none;
+}
+.journal-link:hover { text-decoration: underline; }
+</style>
