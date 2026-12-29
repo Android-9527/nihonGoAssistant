@@ -1,8 +1,19 @@
 <template>
   <section class="home">
     <header class="hero">
-      <h1>{{ isEn() ? 'Learning Center' : '学习中心' }}</h1>
-      <p>{{ isEn() ? 'Study from textbooks, words and grammar.' : '从课本、单词、语法三个模块进入学习。' }}</p>
+      <div class="hero-copy">
+        <h1>{{ isEn() ? 'Learning Center' : '学习中心' }}</h1>
+        <p>{{ isEn() ? 'Study from textbooks, words and grammar.' : '从课本、单词、语法三个模块进入学习。' }}</p>
+      </div>
+      <a
+        class="google-play-link"
+        href="https://play.google.com/store/apps/details?id=com.nihon.nihon_go"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        <span class="google-play-label">NihonGoLab · Android</span>
+        <strong>{{ isEn() ? 'Get it on Google Play' : 'Google Play 下载' }}</strong>
+      </a>
     </header>
 
     <div class="module-grid">
@@ -263,6 +274,11 @@ export default {
 }
 
 .hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
   background: linear-gradient(135deg, #e0f2fe, #eef2ff 55%, #fef9c3);
   border: 1px solid #cbd5e1;
   border-radius: 16px;
@@ -277,6 +293,38 @@ export default {
 .hero p {
   margin: 6px 0 0;
   color: #334155;
+}
+
+.google-play-link {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 16px;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  background: #0f172a;
+  color: #fff;
+  text-decoration: none;
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.google-play-label {
+  color: #cbd5e1;
+  font-size: 12px;
+}
+
+.google-play-link strong {
+  font-size: 15px;
+}
+
+.google-play-link:hover {
+  background: #1e293b;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.15);
+}
+
+.google-play-link:focus-visible {
+  outline: 2px solid #0369a1;
+  outline-offset: 3px;
 }
 
 .module-grid {
