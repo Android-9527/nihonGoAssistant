@@ -1,11 +1,9 @@
 <template>
   <div class="layout">
-    <RouterLink v-if="$route.name === 'home'" class="journal-link" to="/journal">
-      theoryRob 的见闻录 <span aria-hidden="true">→</span>
-    </RouterLink>
     <header class="topbar">
       <h1 class="brand">NihonGo Assistant</h1>
       <nav class="nav">
+        <RouterLink to="/journal" class="nav-link" active-class="is-active">{{ isEn ? 'Journal' : '见闻录' }}</RouterLink>
         <RouterLink to="/home" class="nav-link" active-class="is-active">{{ isEn ? 'Home' : '主页' }}</RouterLink>
         <RouterLink to="/about" class="nav-link" active-class="is-active">{{ isEn ? 'About' : '关于' }}</RouterLink>
         <RouterLink v-if="!isLoggedIn" to="/login" class="nav-link" active-class="is-active">{{ isEn ? 'Log in' : '登录' }}</RouterLink>
@@ -42,13 +40,11 @@ export default {
 </script>
 
 <style scoped>
-.journal-link {
-  padding: 9px 20px;
-  text-align: center;
-  color: #334155;
-  background: #faf8f2;
-  font: 16px/1.5 Georgia, "Songti SC", serif;
-  text-decoration: none;
+.nav-link { white-space: nowrap; }
+
+@media (max-width: 640px) {
+  .nav { gap: 4px; }
+  .nav-link, .lang-btn { padding-inline: 6px; }
+  .lang-btn { margin-left: 0; }
 }
-.journal-link:hover { text-decoration: underline; }
 </style>
