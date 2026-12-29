@@ -32,7 +32,7 @@
     <article class="card">
       <h2>3. 前端 Vue 结构</h2>
       <ul class="list">
-        <li><strong>全局入口：</strong>主页、关于、捐赠。</li>
+        <li><strong>全局入口：</strong>主页、关于。</li>
         <li><strong>关于：</strong>设计逻辑、关于作者、版本更新。</li>
         <li><strong>主页：</strong>我的课本、我的单词、我的语法。</li>
         <li><strong>我的课本：</strong>课本列表 - 章节页 - 学习路径页 - 单词/语法/课文/测试。</li>
